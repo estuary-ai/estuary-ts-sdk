@@ -39,7 +39,7 @@ export interface EstuaryConfig {
   audioSampleRate?: number;
   /** Opt in to A2F bot_animation events (requires global ENABLE_A2F=true on the backend; also requires audioSampleRate=16000 for the worker A2F gate to fire). Default: false */
   enableAnimation?: boolean;
-  /** Opt in to SARAH bot_pose events for full-body cospeech animation (52-bone SMPL-X canonical quat frames; 22 body + 30 finger). Requires the active character to have a SARAH inference provider provisioned AND audioSampleRate=16000 (HuBERT 16 kHz gate). Default: false. See SDK_CONTRACT.md §body_animation_stream. */
+  /** Opt in to GestureSync bot_pose events for full-body cospeech animation (126-joint MHR LOCAL quat frames, rig `mhr126`; the skeleton arrives once in `SessionInfo.animationCapabilities.body.descriptor`). Requires the active character to have body animation provisioned AND audioSampleRate=16000 (HuBERT 16 kHz gate). Default: false. See SDK_CONTRACT.md §body_animation_stream. */
   enableBodyAnimation?: boolean;
   /** Auto-reconnect on disconnect (default: true) */
   autoReconnect?: boolean;
@@ -114,11 +114,32 @@ export enum ConnectionState {
 // ─── Wire Format Types (snake_case from server) ─────────────────
 
 /** @internal */
+export interface WireMhrRigDescriptor {
+  joint_names: string[];
+  parents: number[];
+  rest_local_translations_m: [number, number, number][];
+  rest_local_quats_xyzw: [number, number, number, number][];
+}
+
+/** @internal */
+export interface WireAnimationCapabilities {
+  face?: { active: boolean; provider: string };
+  body?: {
+    active: boolean;
+    provider: string;
+    rig: string;
+    rig_version?: string;
+    descriptor?: WireMhrRigDescriptor;
+  };
+}
+
+/** @internal */
 export interface WireSessionInfo {
   session_id: string;
   conversation_id: string;
   character_id: string;
   player_id: string;
+  animation_capabilities?: WireAnimationCapabilities;
 }
 
 /** @internal */
@@ -154,23 +175,16 @@ export interface WireBotAnimation {
   is_final: boolean;
 }
 
-// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream).
-// Emitted by the gateway response_router after worker -> SARAH Triton.
-/** @internal */
-export interface WireBoneQuat {
-  name: string;
-  quat: [number, number, number, number]; // xyzw, right-handed, w >= 0
-}
-
+// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream, 1.64).
+// Emitted by the gateway response_router after worker -> GestureSync Triton.
 /** @internal */
 export interface WireBotPose {
   message_id: string;
   sequence: number; // 0-based; -1 on terminator
   time_code_sec: number;
-  fps: number; // always 30 for v2.0
-  bones: WireBoneQuat[]; // 52 entries: 22 body + 30 finger; [] on terminator
-  hips_world: [number, number, number]; // SMPL-X canonical, meters
-  hips_local_to_floor: [number, number, number];
+  fps: number; // always 30
+  quats: number[]; // 126 joints x xyzw LOCAL, descriptor order (504 numbers); [] on terminator
+  hips_world: [number, number, number]; // root delta, MHR canonical frame, meters
   emit_epoch_ms: number;
   is_final: boolean; // true only on terminator (sequence === -1)
 }
@@ -249,11 +263,38 @@ export interface WireClientAction {
 
 // ─── Public Types (camelCase) ────────────────────────────────────
 
+/** The bot_pose skeleton, sent once per session (SDK_CONTRACT.md `MhrRigDescriptor`). Wire order everywhere. */
+export interface MhrRigDescriptor {
+  /** 126 MHR joint names ("root", "l_upleg", …, "c_head_null"). */
+  jointNames: string[];
+  /** Kinematic parent index per joint; -1 for the root; parent < child. */
+  parents: number[];
+  /** Rest offset from the parent in the parent's rest frame, meters (root = [0,0,0]). */
+  restLocalTranslationsM: [number, number, number][];
+  /** Rest LOCAL rotation, xyzw; FK of these gives the MHR A-pose rest (root local == global). */
+  restLocalQuatsXyzw: [number, number, number, number][];
+}
+
+export interface AnimationCapabilities {
+  face?: { active: boolean; provider: string };
+  body?: {
+    active: boolean;
+    provider: string;
+    /** Skeleton id of the bot_pose wire. Hard-gate the body receiver on `"mhr126"`. */
+    rig: string;
+    rigVersion?: string;
+    /** Present when `active` is true. */
+    descriptor?: MhrRigDescriptor;
+  };
+}
+
 export interface SessionInfo {
   sessionId: string;
   conversationId: string;
   characterId: string;
   playerId: string;
+  /** Per-session animation capabilities (SDK_CONTRACT.md §session_info). */
+  animationCapabilities?: AnimationCapabilities;
 }
 
 export interface BotResponse {
@@ -298,28 +339,27 @@ export interface BotAnimation {
   isFinal: boolean;
 }
 
-/** Single bone in a SARAH bot_pose frame. `quat` is xyzw float32, right-hand convention, w >= 0. */
-export interface BoneQuat {
-  name: string;
-  quat: [number, number, number, number];
-}
+/** The bot_pose wire rig this SDK understands (SDK_CONTRACT 1.64). */
+export const BODY_RIG_ID = 'mhr126';
 
 /**
- * SARAH cospeech body-motion frame (SDK_CONTRACT.md body_animation_stream).
- * 52 bones: 22 body + 30 finger. Stable-prefix invariant: bones[0..22] is
- * byte-identical to the legacy v10 22-bone wire so consumers without finger
- * Live Link can keep iterating bones.slice(0, 22).
+ * GestureSync cospeech body-motion frame (SDK_CONTRACT.md body_animation_stream, rig `mhr126`).
  *
- * Terminator chunk: sequence === -1, bones === [], isFinal === true. Do NOT render.
+ * `quats` is flat: joint `j`'s LOCAL rotation is `quats[4j .. 4j+3]` (xyzw), in the
+ * order of `SessionInfo.animationCapabilities.body.descriptor`, relative to that
+ * joint's descriptor parent. Identity is NOT the rest pose (MHR A-pose locals).
+ * A linked quat may arrive with w < 0 (cross-chunk sign continuity) — keep its sign.
+ *
+ * Terminator chunk: sequence === -1, quats === [], isFinal === true. Do NOT render.
  */
 export interface BotPose {
   messageId: string;
   sequence: number;
   timeCodeSec: number;
   fps: number;
-  bones: BoneQuat[];
+  quats: number[];
+  /** Root position delta in meters, MHR canonical frame (+Y up, +Z forward, +X agent's left). */
   hipsWorld: [number, number, number];
-  hipsLocalToFloor: [number, number, number];
   emitEpochMs: number;
   isFinal: boolean;
 }
@@ -419,12 +459,35 @@ export interface MemoryUpdatedEvent {
 
 /** @internal */
 export function toSessionInfo(wire: WireSessionInfo): SessionInfo {
-  return {
+  const info: SessionInfo = {
     sessionId: wire.session_id,
     conversationId: wire.conversation_id,
     characterId: wire.character_id,
     playerId: wire.player_id,
   };
+  const caps = wire.animation_capabilities;
+  if (caps) {
+    info.animationCapabilities = {};
+    if (caps.face) info.animationCapabilities.face = { active: caps.face.active, provider: caps.face.provider };
+    if (caps.body) {
+      const d = caps.body.descriptor;
+      info.animationCapabilities.body = {
+        active: caps.body.active,
+        provider: caps.body.provider,
+        rig: caps.body.rig,
+        rigVersion: caps.body.rig_version,
+        descriptor: d
+          ? {
+              jointNames: d.joint_names,
+              parents: d.parents,
+              restLocalTranslationsM: d.rest_local_translations_m,
+              restLocalQuatsXyzw: d.rest_local_quats_xyzw,
+            }
+          : undefined,
+      };
+    }
+  }
+  return info;
 }
 
 /** @internal */
@@ -479,9 +542,8 @@ export function toBotPose(wire: WireBotPose): BotPose {
     sequence: wire.sequence,
     timeCodeSec: wire.time_code_sec,
     fps: wire.fps,
-    bones: wire.bones,
+    quats: wire.quats,
     hipsWorld: wire.hips_world,
-    hipsLocalToFloor: wire.hips_local_to_floor,
     emitEpochMs: wire.emit_epoch_ms,
     isFinal: wire.is_final,
   };
@@ -696,7 +758,7 @@ export type EstuaryEventMap = {
   botResponse: (response: BotResponse) => void;
   botVoice: (voice: BotVoice) => void;
   botAnimation: (frame: BotAnimation) => void;
-  /** SARAH cospeech body-motion frame (52-bone). Requires enableBodyAnimation: true and a SARAH-provisioned character. */
+  /** GestureSync cospeech body-motion frame (126-joint `mhr126`). Requires enableBodyAnimation: true and a body-provisioned character. */
   botPose: (frame: BotPose) => void;
   sttResponse: (response: SttResponse) => void;
   interrupt: (data: InterruptData) => void;

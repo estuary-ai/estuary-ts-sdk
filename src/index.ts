@@ -16,7 +16,8 @@ export type {
   AudioPlaybackMetadata,
   BotAnimation,
   BotPose,
-  BoneQuat,
+  MhrRigDescriptor,
+  AnimationCapabilities,
   SttResponse,
   InterruptData,
   QuotaExceededData,
@@ -51,7 +52,7 @@ export type {
   ShareOpenResponse,
 } from './types';
 
-export { ConnectionState } from './types';
+export { ConnectionState, BODY_RIG_ID } from './types';
 
 // Animation subsystem
 export { AnimationFrameBuffer } from './animation';
