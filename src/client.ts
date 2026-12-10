@@ -17,6 +17,8 @@ import {
   BotResponse,
   BotVoice,
   AudioPlaybackMetadata,
+  BotAudioGap,
+  BotAudioPlaybackStats,
   SttResponse,
   VoiceManager,
   ScriptLine,
@@ -388,6 +390,10 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     this.voiceManager.setAudioLevelCallback?.((level: number) => {
       this.emit('botAudioLevel', level);
     });
+    // Server-inserted silence in a reply's LiveKit audio (contract 1.65)
+    this.voiceManager.setAudioGapCallback?.((gap: BotAudioGap) => {
+      this.emit('botAudioGap', gap);
+    });
 
     this.emit('voiceStarted');
   }
@@ -574,6 +580,23 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
    */
   getPlaybackStream(): MediaStream | null {
     return this.audioPlayer?.playbackStream ?? null;
+  }
+
+  /**
+   * WebRTC jitter-buffer counters for the bot's audio track (LiveKit transport
+   * only; null otherwise or before the bot's track is subscribed).
+   *
+   * An `<audio>` element's `currentTime` counts every sample played out,
+   * including those the jitter buffer conceals or inserts to stretch audio, so
+   * an animation clock built on it drifts ahead of the speech (0.73 s over a
+   * 42 s reply was measured locally). Subtract
+   * `(concealedSamples + insertedSamplesForDeceleration -
+   * removedSamplesForAcceleration) / sampleRate` accumulated since your anchor,
+   * and hold through `botAudioGap` silences, to follow the speech itself.
+   * Poll a few times a second; each call reads `RTCRtpReceiver.getStats()`.
+   */
+  async getBotAudioPlaybackStats(): Promise<BotAudioPlaybackStats | null> {
+    return (await this.voiceManager?.getPlaybackStats?.()) ?? null;
   }
 
   /** Whether mic suppression during playback is enabled */

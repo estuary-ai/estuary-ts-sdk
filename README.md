@@ -308,6 +308,8 @@ client.on('livekitDisconnected', () => { /* left LiveKit room */ });
 // Audio playback
 client.on('audioPlaybackStarted', (messageId) => { /* bot audio started playing */ });
 client.on('audioPlaybackComplete', (messageId) => { /* bot audio finished playing */ });
+// LiveKit only: silence the server inserted because TTS stalled mid-reply
+client.on('botAudioGap', ({ messageId, atMs, silenceMs, final }) => { /* hold animation at atMs */ });
 
 // Memory
 client.on('memoryUpdated', (event) => { /* real-time memory extraction */ });
@@ -315,6 +317,25 @@ client.on('memoryUpdated', (event) => { /* real-time memory extraction */ });
 // Errors & limits
 client.on('error', (error) => { /* EstuaryError */ });
 client.on('quotaExceeded', (data) => { /* rate limited */ });
+```
+
+### Keeping animation in sync with LiveKit audio
+
+A LiveKit `<audio>` element's `currentTime` counts every sample played out,
+including those WebRTC's jitter buffer conceals or inserts to stretch audio, and
+the server pads TTS stalls with silence that animation streams don't contain. A
+clock built on raw `currentTime` therefore drifts ahead of the speech over a long
+reply. To follow the speech itself:
+
+```typescript
+const stats = await client.getBotAudioPlaybackStats(); // poll ~10x per second
+// seconds played that were not speech, since session start:
+const notSpeechS = stats
+  ? (stats.concealedSamples + stats.insertedSamplesForDeceleration
+      - stats.removedSamplesForAcceleration) / stats.sampleRate
+  : 0;
+// speech clock = currentTime elapsed since your anchor − notSpeechS gained since the anchor,
+// then hold at each botAudioGap's atMs for its silenceMs (indefinitely while !final).
 ```
 
 ## Error Handling

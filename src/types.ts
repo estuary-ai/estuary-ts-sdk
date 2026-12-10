@@ -329,6 +329,49 @@ export interface AudioPlaybackMetadata {
   ttsFirstPcmEpochMs?: number;
 }
 
+/**
+ * Silence the server inserted into a reply's LiveKit audio because TTS
+ * delivery stalled (SDK_CONTRACT 1.65, `estuary.audio_gap`). `atMs` is on the
+ * reply's own audio timeline, which `botPose` frame indices (`frame / 30` s) and
+ * `botAnimation.timeCodeSec` share; neither stream contains the silence, so an
+ * animation clock driven by audio playback should hold at `atMs` for
+ * `silenceMs` (indefinitely while `final` is false). LiveKit transport only.
+ */
+export interface BotAudioGap {
+  messageId: string;
+  /** Reply audio time (ms) at which the silence starts. */
+  atMs: number;
+  /** Silence inserted so far (ms); 0 on the opening event. */
+  silenceMs: number;
+  /** False when the gap opens, true once speech resumes with the total length. */
+  final: boolean;
+}
+
+/**
+ * Cumulative WebRTC jitter-buffer counters for the bot's audio track
+ * (`inbound-rtp` stats; samples at `sampleRate`). A media element's
+ * `currentTime` advances with every sample played out, including the ones the
+ * jitter buffer conceals or inserts to stretch audio, so it runs ahead of the
+ * speech by `(concealedSamples + insertedSamplesForDeceleration -
+ * removedSamplesForAcceleration) / sampleRate` seconds. Fields a browser does
+ * not report are 0. LiveKit transport only.
+ */
+export interface BotAudioPlaybackStats {
+  /** Audio samples per second the counters are expressed in (usually 48000). */
+  sampleRate: number;
+  totalSamplesReceived: number;
+  /** Seconds of audio played out, concealment and stretching included. */
+  totalSamplesDuration: number;
+  concealedSamples: number;
+  silentConcealedSamples: number;
+  insertedSamplesForDeceleration: number;
+  removedSamplesForAcceleration: number;
+  jitterBufferDelay: number;
+  jitterBufferEmittedCount: number;
+  /** performance.now() when the stats were read. */
+  readAtMs: number;
+}
+
 export interface BotAnimation {
   messageId: string;
   sequence: number;
@@ -777,6 +820,8 @@ export type EstuaryEventMap = {
   audioPlaybackComplete: (messageId: string) => void;
   /** Bot audio level 0.0–1.0, emitted during playback for both transports. */
   botAudioLevel: (level: number) => void;
+  /** Silence the server inserted into a reply's audio (LiveKit only, contract 1.65). */
+  botAudioGap: (gap: BotAudioGap) => void;
   memoryUpdated: (event: MemoryUpdatedEvent) => void;
   scriptLineStarted: (info: ScriptLineStartedInfo) => void;
   scriptComplete: (info: { reason: ScriptEndReason }) => void;
@@ -796,6 +841,10 @@ export interface VoiceManager {
   ): void;
   /** Set callback for audio level updates (0-1) during bot speech. */
   setAudioLevelCallback?(cb: (level: number) => void): void;
+  /** Set callback for server-inserted audio gaps (LiveKit only). */
+  setAudioGapCallback?(cb: (gap: BotAudioGap) => void): void;
+  /** Jitter-buffer counters for the bot's audio track (LiveKit only). */
+  getPlaybackStats?(): Promise<BotAudioPlaybackStats | null>;
   readonly isMuted: boolean;
   readonly isActive: boolean;
   dispose(): void;

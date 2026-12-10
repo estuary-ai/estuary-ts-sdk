@@ -1,9 +1,14 @@
 import type {
   AudioProcessingOptions,
   AudioPlaybackMetadata,
+  BotAudioGap,
+  BotAudioPlaybackStats,
   VoiceManager,
   LiveKitTokenResponse,
 } from '../types';
+
+/** LiveKit data topic carrying server-inserted audio gaps (SDK_CONTRACT 1.65). */
+export const AUDIO_GAP_TOPIC = 'estuary.audio_gap';
 import type { SocketManager } from '../connection/socket-manager';
 import type { Logger } from '../utils/logger';
 import { EstuaryError, ErrorCode } from '../errors';
@@ -20,6 +25,10 @@ export class LiveKitVoiceManager implements VoiceManager {
     metadata?: AudioPlaybackMetadata,
   ) => void) | null = null;
   private audioLevelCallback: ((level: number) => void) | null = null;
+  private audioGapCallback: ((gap: BotAudioGap) => void) | null = null;
+  // The bot's subscribed audio track (livekit-client RemoteAudioTrack), read
+  // for jitter-buffer stats by getPlaybackStats().
+  private botAudioTrack: any = null;
 
   // Audio level polling (via LiveKit's server-pushed participant.audioLevel)
   private botParticipant: any = null;
@@ -56,6 +65,26 @@ export class LiveKitVoiceManager implements VoiceManager {
 
   setAudioLevelCallback(cb: (level: number) => void): void {
     this.audioLevelCallback = cb;
+  }
+
+  setAudioGapCallback(cb: (gap: BotAudioGap) => void): void {
+    this.audioGapCallback = cb;
+  }
+
+  /** Jitter-buffer counters for the bot's audio track, or null before it is
+   *  subscribed (or when the browser reports no inbound-rtp audio stats). */
+  async getPlaybackStats(): Promise<BotAudioPlaybackStats | null> {
+    const track = this.botAudioTrack;
+    if (!track) return null;
+    try {
+      const receiver: RTCRtpReceiver | undefined = track.receiver;
+      const report: RTCStatsReport | undefined = receiver
+        ? await receiver.getStats()
+        : await track.getRTCStatsReport?.();
+      return report ? readInboundAudioStats(report, performance.now()) : null;
+    } catch {
+      return null;
+    }
   }
 
   async start(): Promise<void> {
@@ -105,6 +134,7 @@ export class LiveKitVoiceManager implements VoiceManager {
     ) => {
       if (track.kind === Track.Kind.Audio) {
         this.logger.debug('Bot audio track subscribed from', participant.identity);
+        this.botAudioTrack = track;
         const audioElement = track.attach();
         audioElement.autoplay = true;
         audioElement.style.display = 'none';
@@ -125,6 +155,7 @@ export class LiveKitVoiceManager implements VoiceManager {
       if (track.kind === Track.Kind.Audio) {
         this.stopAudioLevelPolling();
         this.botParticipant = null;
+        if (this.botAudioTrack === track) this.botAudioTrack = null;
         this.smoothedAudioLevel = 0;
         track.detach().forEach((el: HTMLMediaElement) => el.remove());
       }
@@ -136,8 +167,23 @@ export class LiveKitVoiceManager implements VoiceManager {
       this._isBotSpeaking = false;
       this.stopAudioLevelPolling();
       this.botParticipant = null;
+      this.botAudioTrack = null;
       this.smoothedAudioLevel = 0;
       this.speakingStateCallback?.(false, this.speakingMetadata);
+    });
+
+    // Server-inserted silence in a reply's audio (estuary.audio_gap). Data
+    // packets skip the jitter buffer, so a gap normally arrives before it is heard.
+    this.room.on(RoomEvent.DataReceived, (
+      payload: Uint8Array,
+      participant: any,
+      _kind: unknown,
+      topic?: string,
+    ) => {
+      if (topic !== AUDIO_GAP_TOPIC) return;
+      if (participant && participant === this.room?.localParticipant) return;
+      const gap = readAudioGapPacket(payload);
+      if (gap) this.audioGapCallback?.(gap);
     });
 
     // Connect to room
@@ -245,6 +291,7 @@ export class LiveKitVoiceManager implements VoiceManager {
     this._isBotSpeaking = false;
     this.stopAudioLevelPolling();
     this.botParticipant = null;
+    this.botAudioTrack = null;
     this.smoothedAudioLevel = 0;
 
     // Fire final "stopped" if bot was considered speaking
@@ -283,9 +330,11 @@ export class LiveKitVoiceManager implements VoiceManager {
   dispose(): void {
     this.speakingStateCallback = null;
     this.audioLevelCallback = null;
+    this.audioGapCallback = null;
     this._isBotSpeaking = false;
     this.stopAudioLevelPolling();
     this.botParticipant = null;
+    this.botAudioTrack = null;
     this.smoothedAudioLevel = 0;
     this.speakingMetadata = { transport: 'livekit' };
 
@@ -375,6 +424,75 @@ export class LiveKitVoiceManager implements VoiceManager {
       this.socketManager.emitEvent('livekit_token');
     });
   }
+}
+
+/** Parse one `estuary.audio_gap` data packet (UTF-8 JSON, snake_case wire).
+ * Returns null for anything malformed. Exported for a pure unit test;
+ * application code receives gaps through EstuaryClient's botAudioGap event. */
+export function readAudioGapPacket(payload: Uint8Array | string): BotAudioGap | null {
+  let wire: unknown;
+  try {
+    const text = typeof payload === 'string' ? payload : new TextDecoder().decode(payload);
+    wire = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!wire || typeof wire !== 'object') return null;
+  const w = wire as Record<string, unknown>;
+  const atMs = Number(w.at_ms);
+  const silenceMs = Number(w.silence_ms ?? 0);
+  if (
+    typeof w.message_id !== 'string'
+    || !w.message_id
+    || !Number.isFinite(atMs)
+    || atMs < 0
+    || !Number.isFinite(silenceMs)
+    || silenceMs < 0
+  ) {
+    return null;
+  }
+  return {
+    messageId: w.message_id,
+    atMs,
+    silenceMs,
+    final: w.final === true,
+  };
+}
+
+/** Pick the audio `inbound-rtp` entry from a receiver's stats report.
+ * Exported for a pure unit test. */
+export function readInboundAudioStats(
+  report: { forEach(cb: (value: any) => void): void },
+  readAtMs: number,
+): BotAudioPlaybackStats | null {
+  let inbound: any = null;
+  report.forEach((entry: any) => {
+    if (entry?.type !== 'inbound-rtp' || entry.kind !== 'audio') return;
+    if (!inbound || (entry.packetsReceived ?? 0) > (inbound.packetsReceived ?? 0)) {
+      inbound = entry;
+    }
+  });
+  if (!inbound) return null;
+  const num = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const totalSamplesReceived = num(inbound.totalSamplesReceived);
+  const totalSamplesDuration = num(inbound.totalSamplesDuration);
+  // Counters are in decoder output samples; derive the rate rather than assume it.
+  const sampleRate = totalSamplesDuration > 0.5 && totalSamplesReceived > 0
+    ? Math.round(totalSamplesReceived / totalSamplesDuration)
+    : 48000;
+  return {
+    sampleRate,
+    totalSamplesReceived,
+    totalSamplesDuration,
+    concealedSamples: num(inbound.concealedSamples),
+    silentConcealedSamples: num(inbound.silentConcealedSamples),
+    insertedSamplesForDeceleration: num(inbound.insertedSamplesForDeceleration),
+    removedSamplesForAcceleration: num(inbound.removedSamplesForAcceleration),
+    jitterBufferDelay: num(inbound.jitterBufferDelay),
+    jitterBufferEmittedCount: num(inbound.jitterBufferEmittedCount),
+    readAtMs,
+  };
 }
 
 /** Parse the correlation fields carried on the bot participant. Exported for

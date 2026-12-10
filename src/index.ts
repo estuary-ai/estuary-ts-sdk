@@ -14,6 +14,8 @@ export type {
   BotResponse,
   BotVoice,
   AudioPlaybackMetadata,
+  BotAudioGap,
+  BotAudioPlaybackStats,
   BotAnimation,
   BotPose,
   MhrRigDescriptor,
