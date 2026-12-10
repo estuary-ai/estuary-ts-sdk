@@ -1,3 +1,5 @@
+import type { TokenProvider } from './credentials';
+
 // ─── Configuration ───────────────────────────────────────────────
 
 /**
@@ -27,13 +29,24 @@ export interface AudioProcessingOptions {
 export interface EstuaryConfig {
   /** Base URL of the Estuary server (e.g., "https://api.estuary-ai.com") */
   serverUrl: string;
-  /** API key (starts with "est_"). Required unless sessionToken is provided. */
+  /** API key (starts with "est_"). Required unless sessionToken or tokenProvider is provided. */
   apiKey?: string;
   /** Session token from share exchange (starts with "sst_"). Alternative to apiKey for share flows. */
   sessionToken?: string;
+  /**
+   * Restricted client credentials (SDK_CONTRACT v1.31): fetches a short-lived
+   * `ect_` grant from your own backend, which calls `POST /api/v1/client-tokens`
+   * with its server-only API key. The alternative to apiKey on end-user devices,
+   * which must never hold a developer key. The SDK renews the grant on the live
+   * socket before it expires, and reconnects with a fresh one.
+   */
+  tokenProvider?: TokenProvider;
   /** Character (agent) ID */
   characterId: string;
-  /** Unique identifier for the end user */
+  /**
+   * Unique identifier for the end user. With tokenProvider the grant's own
+   * playerId is used instead, since the grant is bound to it.
+   */
   playerId: string;
   /** Audio sample rate in Hz (default: 16000) */
   audioSampleRate?: number;
@@ -51,6 +64,9 @@ export interface EstuaryConfig {
   debug?: boolean;
   /** Voice transport: 'websocket' | 'livekit' | 'auto' (default: 'auto') */
   voiceTransport?: VoiceTransport;
+  /** 'continuous' (default) or explicit press/release with beginPushToTalk()/endPushToTalk().
+   *  Choose before connecting; the server keeps PTT enabled until reconnect. */
+  voiceMode?: VoiceMode;
   /** Enable real-time memory extraction after each response (default: false) */
   realtimeMemory?: boolean;
   /** Suppress mic during TTS playback (software AEC fallback, disables barge-in). Default: false */
@@ -83,6 +99,7 @@ export interface EstuaryConfig {
 }
 
 export type VoiceTransport = 'websocket' | 'livekit' | 'auto';
+export type VoiceMode = 'continuous' | 'push_to_talk';
 
 /** Per-session *device* capability declaration. Pass on `EstuaryConfig.capabilities`.
  *
@@ -175,7 +192,7 @@ export interface WireBotAnimation {
   is_final: boolean;
 }
 
-// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream, 1.64).
+// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream, 1.65).
 // Emitted by the gateway response_router after worker -> GestureSync Triton.
 /** @internal */
 export interface WireBotPose {
@@ -297,6 +314,24 @@ export interface SessionInfo {
   animationCapabilities?: AnimationCapabilities;
 }
 
+export interface GuardrailEvent {
+  eventId: string;
+  messageId: string;
+  characterId: string;
+  action: 'regenerating' | 'fallback' | 'acknowledgment_blocked';
+  attempt: number;
+  categories: string[];
+}
+
+export interface WireGuardrailEvent {
+  event_id: string;
+  message_id: string;
+  character_id: string;
+  action: GuardrailEvent['action'];
+  attempt: number;
+  categories: string[];
+}
+
 export interface BotResponse {
   text: string;
   isFinal: boolean;
@@ -331,7 +366,7 @@ export interface AudioPlaybackMetadata {
 
 /**
  * Silence the server inserted into a reply's LiveKit audio because TTS
- * delivery stalled (SDK_CONTRACT 1.65, `estuary.audio_gap`). `atMs` is on the
+ * delivery stalled (SDK_CONTRACT 1.66, `estuary.audio_gap`). `atMs` is on the
  * reply's own audio timeline, which `botPose` frame indices (`frame / 30` s) and
  * `botAnimation.timeCodeSec` share; neither stream contains the silence, so an
  * animation clock driven by audio playback should hold at `atMs` for
@@ -382,7 +417,7 @@ export interface BotAnimation {
   isFinal: boolean;
 }
 
-/** The bot_pose wire rig this SDK understands (SDK_CONTRACT 1.64). */
+/** The bot_pose wire rig this SDK understands (SDK_CONTRACT 1.65). */
 export const BODY_RIG_ID = 'mhr126';
 
 /**
@@ -799,6 +834,7 @@ export type EstuaryEventMap = {
   reconnecting: (attempt: number) => void;
   connectionStateChanged: (state: ConnectionState) => void;
   botResponse: (response: BotResponse) => void;
+  guardrailEvent: (event: GuardrailEvent) => void;
   botVoice: (voice: BotVoice) => void;
   botAnimation: (frame: BotAnimation) => void;
   /** GestureSync cospeech body-motion frame (126-joint `mhr126`). Requires enableBodyAnimation: true and a body-provisioned character. */
@@ -820,7 +856,7 @@ export type EstuaryEventMap = {
   audioPlaybackComplete: (messageId: string) => void;
   /** Bot audio level 0.0–1.0, emitted during playback for both transports. */
   botAudioLevel: (level: number) => void;
-  /** Silence the server inserted into a reply's audio (LiveKit only, contract 1.65). */
+  /** Silence the server inserted into a reply's audio (LiveKit only, contract 1.66). */
   botAudioGap: (gap: BotAudioGap) => void;
   memoryUpdated: (event: MemoryUpdatedEvent) => void;
   scriptLineStarted: (info: ScriptLineStartedInfo) => void;
@@ -833,6 +869,9 @@ export interface VoiceManager {
   start(): Promise<void>;
   stop(): Promise<void>;
   toggleMute(): void;
+  beginPushToTalk?(): Promise<void>;
+  endPushToTalk?(): Promise<void>;
+  readonly isPushToTalkActive?: boolean;
   /** Suppress audio sending (software AEC). No-op if not supported. */
   setSuppressed?(suppressed: boolean): void;
   /** Set callback for speaking state from participant attributes (LiveKit only). */
@@ -857,7 +896,9 @@ export interface MemoryListOptions {
   status?: string;
   limit?: number;
   offset?: number;
+  /** @deprecated Never honoured by the gateway; no longer sent. */
   sortBy?: 'created_at' | 'confidence' | 'last_accessed_at';
+  /** @deprecated Never honoured by the gateway; no longer sent. */
   sortOrder?: 'asc' | 'desc';
 }
 
@@ -947,8 +988,16 @@ export interface MemoryGraphResponse {
   stale?: boolean;
 }
 
+/** One semantic search hit, exactly as the gateway returns it. */
+export interface MemorySearchResult {
+  memoryId: string;
+  /** Similarity to the query (higher is closer). */
+  similarity: number;
+  content: string;
+}
+
 export interface MemorySearchResponse {
-  results: { memory: MemoryData; score: number; similarityScore: number }[];
+  results: MemorySearchResult[];
   query: string;
   total: number;
 }

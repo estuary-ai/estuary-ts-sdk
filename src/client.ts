@@ -1,4 +1,5 @@
 import { SocketManager } from './connection/socket-manager';
+import { CredentialProvider } from './credentials';
 import { createVoiceManager } from './voice/voice-manager';
 import { RestClient } from './rest/rest-client';
 import { MemoryClient } from './rest/memory-client';
@@ -7,6 +8,7 @@ import { AudioPlayer } from './audio/audio-player';
 import { TypedEventEmitter } from './utils/event-emitter';
 import { Logger } from './utils/logger';
 import { EstuaryError, ErrorCode } from './errors';
+import { CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE } from './version';
 import {
   EstuaryConfig,
   EstuaryEventMap,
@@ -30,7 +32,8 @@ import { ScriptPlayer, type ScriptHost } from './scripting/script-player';
 
 const DEFAULT_SAMPLE_RATE = 24000;
 const REST_UNAVAILABLE_MESSAGE =
-  'REST API not available with session token auth. Use a server-side proxy for REST calls.';
+  'REST API not available with session token auth. Use a server-side proxy for REST calls, '
+  + 'or with tokenProvider, call connect() before using memory.';
 // After this long hidden, a socket that still reports connected is treated as
 // a zombie: past the server's Engine.IO ping window (~45s of silence) the
 // server side is gone, but a page resumed from iOS suspension only finds out
@@ -46,6 +49,10 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
   private _memory: MemoryClient | null = null;
   private _character: CharacterClient | null = null;
   private _sessionInfo: SessionInfo | null = null;
+  // Restricted client credentials (tokenProvider): the grant cache, and the
+  // Bearer REST client whose memory client waits for connect().
+  private credentials: CredentialProvider | null = null;
+  private restClient: RestClient | null = null;
   private actionParsers = new Map<string, StreamingActionParser>();
   private _hasAutoInterrupted = false;
   private _autoInterruptGraceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -69,22 +76,28 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
   constructor(config: EstuaryConfig) {
     super();
 
-    if (!config.apiKey && !config.sessionToken) {
+    if (!config.apiKey && !config.sessionToken && !config.tokenProvider) {
       throw new EstuaryError(
         ErrorCode.AUTH_FAILED,
-        'Either apiKey or sessionToken must be provided',
+        'One of apiKey, sessionToken or tokenProvider must be provided',
       );
     }
 
-    this.config = config;
+    this.config = { ...config }; // Voice mode is fixed for this client's sessions.
     this.logger = new Logger(config.debug ?? false);
-    this.socketManager = new SocketManager(config, this.logger);
+    this.credentials = config.tokenProvider ? new CredentialProvider(config.tokenProvider) : null;
+    this.socketManager = new SocketManager(config, this.logger, this.credentials);
     this.forwardSocketEvents();
     this.bindPageLifecycle();
 
-    // REST clients require an apiKey. Session-token flows (share links) must
-    // use a server-side proxy for any REST calls.
-    if (config.apiKey) {
+    // REST clients require an apiKey or a client grant. Session-token flows
+    // (share links) must use a server-side proxy for any REST calls.
+    if (this.credentials) {
+      // Grants authenticate REST with Bearer and are bound to their canonical
+      // player, which connect() learns: the memory client is created there.
+      this.restClient = new RestClient(config.serverUrl, '', undefined, this.credentials);
+      this._character = new CharacterClient(this.restClient);
+    } else if (config.apiKey) {
       const restClient = new RestClient(config.serverUrl, config.apiKey);
       this._memory = new MemoryClient(restClient, config.characterId, config.playerId);
       this._character = new CharacterClient(restClient);
@@ -119,7 +132,10 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     const url = `${serverUrl.replace(/\/+$/, '')}/api/v1/share/${shareId}/open`;
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        [CLIENT_HEADER_NAME]: CLIENT_HEADER_VALUE,
+      },
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
@@ -151,6 +167,9 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     this.logger.info('Connecting...');
     const session = await this.socketManager.connect();
     this._sessionInfo = session;
+    if (this.restClient && !this._memory) {
+      this._memory = new MemoryClient(this.restClient, this.config.characterId, session.playerId);
+    }
     return session;
   }
 
@@ -326,6 +345,7 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
       this.socketManager,
       sampleRate,
       this.logger,
+      this.config.voiceMode,
       this.config.audioProcessing,
     );
     if (!result) {
@@ -355,7 +375,18 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
       });
     }
 
-    await this.voiceManager.start();
+    const manager = this.voiceManager;
+    try {
+      await manager.start();
+    } catch (err) {
+      manager.dispose();
+      if (this.voiceManager === manager) this.voiceManager = null;
+      throw err;
+    }
+    if (this.voiceManager !== manager) {
+      manager.dispose();
+      throw new EstuaryError(ErrorCode.VOICE_NOT_ACTIVE, 'Voice session ended during setup');
+    }
 
     // Wire LiveKit speaking state (participant attributes) to events
     this.voiceManager.setSpeakingStateCallback?.((
@@ -390,7 +421,7 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     this.voiceManager.setAudioLevelCallback?.((level: number) => {
       this.emit('botAudioLevel', level);
     });
-    // Server-inserted silence in a reply's LiveKit audio (contract 1.65)
+    // Server-inserted silence in a reply's LiveKit audio (contract 1.66)
     this.voiceManager.setAudioGapCallback?.((gap: BotAudioGap) => {
       this.emit('botAudioGap', gap);
     });
@@ -400,13 +431,40 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
 
   /** Stop voice input */
   async stopVoice(): Promise<void> {
-    if (this.voiceManager?.isActive) {
-      await this.voiceManager.stop();
-      this.voiceManager.dispose();
+    const manager = this.voiceManager;
+    if (manager?.isActive) {
+      await manager.stop();
+      manager.dispose();
+      if (this.voiceManager !== manager) return;
       this.voiceManager = null;
       this._isLiveKitSpeaking = false;
       this.emit('voiceStopped');
     }
+  }
+
+  /** Press talk. Await readiness before prompting the user to speak. */
+  async beginPushToTalk(): Promise<void> {
+    this.ensureConnected();
+    if (this.config.voiceMode !== 'push_to_talk') {
+      throw new EstuaryError(ErrorCode.VOICE_MODE_MISMATCH, 'Set voiceMode to push_to_talk before connecting');
+    }
+    if (!this.voiceManager?.isActive || !this.voiceManager.beginPushToTalk) {
+      throw new EstuaryError(ErrorCode.VOICE_NOT_ACTIVE, 'Call startVoice() before pressing talk');
+    }
+    await this.voiceManager.beginPushToTalk();
+  }
+
+  /** Release talk and finalize this turn, keeping the voice session prepared. */
+  async endPushToTalk(): Promise<void> {
+    if (this.config.voiceMode !== 'push_to_talk') {
+      throw new EstuaryError(ErrorCode.VOICE_MODE_MISMATCH, 'Set voiceMode to push_to_talk before connecting');
+    }
+    await this.voiceManager?.endPushToTalk?.();
+  }
+
+  /** Whether the talk button is held, including while waiting for readiness. */
+  get isPushToTalkActive(): boolean {
+    return this.voiceManager?.isPushToTalkActive ?? false;
   }
 
   /**
@@ -686,6 +744,7 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     this.socketManager.on('reconnecting', (attempt) => this.emit('reconnecting', attempt));
     this.socketManager.on('connectionStateChanged', (state) => this.emit('connectionStateChanged', state));
     this.socketManager.on('botResponse', (response) => this.handleBotResponse(response));
+    this.socketManager.on('guardrailEvent', (event) => this.emit('guardrailEvent', event));
     this.socketManager.on('botVoice', (voice) => this.handleBotVoice(voice));
     this.socketManager.on('botAnimation', (frame) => this.emit('botAnimation', frame));
     this.socketManager.on('botPose', (frame) => this.emit('botPose', frame));

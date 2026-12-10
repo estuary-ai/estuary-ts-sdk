@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { BODY_RIG_ID, toBotPose, toSessionInfo } from '../src/types';
 import type { WireBotPose, WireSessionInfo } from '../src/types';
 
-// SDK_CONTRACT 1.64 body_animation_stream: rig mhr126, flat quats, descriptor in session_info.
+// SDK_CONTRACT 1.65 body_animation_stream: rig mhr126, flat quats, descriptor in session_info.
 
 describe('toBotPose (mhr126)', () => {
   it('maps the flat quats frame and drops nothing', () => {

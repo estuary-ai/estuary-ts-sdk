@@ -107,6 +107,49 @@ await client.startVoice();
 client.toggleMute();
 ```
 
+### Push-to-talk
+
+Set `voiceMode: 'push_to_talk'` with either voice transport:
+
+```typescript
+const client = new EstuaryClient({
+  serverUrl: 'https://api.estuary-ai.com',
+  apiKey: 'est_...',
+  characterId: '...',
+  playerId: '...',
+  voiceTransport: 'livekit', // 'websocket' also supported
+  voiceMode: 'push_to_talk',
+});
+
+await client.connect();
+await client.startVoice();       // Prepare the microphone; transmission stays off
+await client.beginPushToTalk();  // Button down; await readiness before speaking
+// Speak while the button is held. Pauses do not submit the turn.
+await client.endPushToTalk();    // Button up; finalize one turn, keep voice prepared
+// Repeat begin/end for the next turn.
+await client.stopVoice();        // End the call and release the microphone
+```
+
+Bind release to pointer-up, pointer-cancel, lost pointer capture, and keyboard
+key-up/blur as appropriate. A release during a pending press cancels transmission;
+check `client.isPushToTalkActive` after awaiting a press before showing a recording
+indicator. Duplicate press/release calls are safe. Always handle rejected promises.
+
+LiveKit keeps its room connected between presses. WebSocket prepares a new speech
+stream per press and flushes the final captured audio block before release. Await
+`beginPushToTalk()` before prompting speech and `endPushToTalk()` before starting a
+new turn. A rapid LiveKit re-press may merge with the preceding turn during the
+server's release grace period. The microphone can remain acquired between turns;
+use `stopVoice()` to release the device.
+
+`toggleMute()` and `suppressMicDuringPlayback` still independently block microphone
+transmission; `isMuted` reports the user mute toggle, while `isPushToTalkActive`
+reports the held button, including pending readiness. Reconnect/page resume prepares
+PTT with the button released. The mode is fixed at client construction because PTT
+is sticky for the server session; use a new client/connection to change modes.
+On a PTT command timeout, reconnect before retrying so a late command cannot affect
+a new turn. The default `voiceMode: 'continuous'` retains automatic turn detection.
+
 ### Interrupts
 
 Interrupt the bot's current response (stops audio playback and generation):
@@ -168,11 +211,18 @@ console.log(character.name, character.avatar);
 const memories = await client.memory.getMemories({ status: 'active', limit: 50 });
 const facts = await client.memory.getCoreFacts();
 const graph = await client.memory.getGraph({ includeEntities: true });
-const results = await client.memory.search('favorite food');
 const timeline = await client.memory.getTimeline({ groupBy: 'week' });
 const stats = await client.memory.getStats();
 await client.memory.deleteAll(true); // pass true to confirm
+
+// Semantic search (optional second argument: limit, 1 to 50, server default 10)
+const { results } = await client.memory.search('favorite food', 5);
+for (const hit of results) {
+  console.log(hit.memoryId, hit.similarity, hit.content);
+}
 ```
+
+These call the public REST API under `/api/v1/characters/{characterId}/players/{playerId}/memories`, and `getCharacter()` calls `GET /api/v1/characters/{characterId}`. Every REST request carries an `X-Estuary-Client: estuary-ts-sdk/<version>` header (the version is also exported as `SDK_VERSION`).
 
 ### Real-Time Memory Extraction
 
@@ -368,20 +418,25 @@ client.on('authError', (message) => {
 });
 ```
 
+REST calls (`client.memory.*`, `client.getCharacter()`) reject with `ErrorCode.REST_ERROR`; the HTTP status is in `error.message` and the parsed response body is in `error.details`. An API key that lacks the scope a call needs (for example `memories:read`) gets `403` with `details.detail = { error: 'insufficient_scope', requiredScope: '...' }`. Keys created before scopes existed hold every scope.
+
 ## Configuration
 
 ```typescript
 interface EstuaryConfig {
   serverUrl: string;           // Server URL
-  apiKey: string;              // API key (est_...)
+  apiKey?: string;             // API key (est_...). Or sessionToken, or tokenProvider
+  sessionToken?: string;       // Share-link session (sst_...)
+  tokenProvider?: TokenProvider; // End-user devices: short-lived grants from your backend
   characterId: string;         // Character ID
-  playerId: string;            // End user ID
+  playerId: string;            // End user ID (ignored with tokenProvider: the grant's own)
   audioSampleRate?: number;    // Default: 24000
   autoReconnect?: boolean;     // Default: true
   maxReconnectAttempts?: number; // Default: 5
   reconnectDelayMs?: number;   // Default: 2000
   debug?: boolean;             // Default: false
   voiceTransport?: 'websocket' | 'livekit' | 'auto'; // Default: 'auto'
+  voiceMode?: 'continuous' | 'push_to_talk'; // Default: 'continuous'
   realtimeMemory?: boolean;    // Enable real-time memory extraction events. Default: false
   suppressMicDuringPlayback?: boolean; // Mute mic while bot audio plays (software AEC). Default: false
   autoInterruptOnSpeech?: boolean;     // Interrupt bot audio when user speaks. Default: true
@@ -397,6 +452,42 @@ interface SessionCapabilities {
   speaker?: boolean;    // Device has a usable speaker
 }
 ```
+
+### Client tokens (end-user devices)
+
+A browser or app you ship must never hold your `est_` API key. Keep the key on
+your backend, which mints a short-lived, restricted `ect_` grant per visitor
+through `POST /api/v1/client-tokens`
+([docs](https://docs.estuary-ai.com/docs/platform/client-tokens)). Give the SDK a
+`tokenProvider` that asks your backend for one:
+
+```typescript
+import { EstuaryClient, type ClientCredential } from '@estuary-ai/sdk';
+
+let sessionId: string | undefined;
+
+const client = new EstuaryClient({
+  serverUrl: 'https://api.estuary-ai.com',
+  characterId: 'your-approved-character-id',
+  playerId: '', // the grant's own playerId is used
+  tokenProvider: async (): Promise<ClientCredential> => {
+    // Your backend, with your own auth. Pass the sessionId back so it renews
+    // the same session rather than starting a new one.
+    const res = await fetch('/api/estuary-token', { method: 'POST', body: JSON.stringify({ sessionId }) });
+    const data = await res.json(); // what /client-tokens returned
+    sessionId = data.sessionId;
+    return { token: data.clientToken, playerId: data.playerId, expiresAt: data.expiresAt };
+  },
+});
+await client.connect();
+```
+
+The SDK caches the grant, uses it for the socket and for REST (as
+`Authorization: Bearer`), and renews it on the live socket 30 seconds before it
+expires, so a conversation outlasts any one grant (60 to 900 seconds). It
+reconnects with a fresh grant. If your backend or the gateway refuses a renewal,
+the session ends with `authError` `credential_renewal_failed`. `client.memory`
+is available once `connect()` resolves. Changing profiles needs a new client.
 
 ### Capability Declaration
 
@@ -419,7 +510,7 @@ const client = new EstuaryClient({
 
 By default the SDK manages the browser page lifecycle for voice sessions. When the page is hidden or dismissed (home button, tab switch, iOS App Clip close), voice is released — the LiveKit room is left so character audio and billing stop immediately. When the page becomes visible again, voice resumes automatically, reconnecting the socket first when the backgrounded one has gone stale. The same applies to unexpected disconnects: voice restarts once the connection is re-established.
 
-`voiceStopped`/`voiceStarted` events fire on these transitions, so apps can keep UI state (mute buttons, indicators) in sync. Note the resumed mic comes up unmuted — re-apply your mute state in a `voiceStarted` handler if your UI has one. Set `manageBrowserLifecycle: false` and/or `resumeVoiceOnReconnect: false` to handle these yourself.
+`voiceStopped`/`voiceStarted` events fire on these transitions, so apps can keep UI state (mute buttons, indicators) in sync. Continuous voice resumes unmuted; PTT resumes with the talk button released. Re-apply your mute state in a `voiceStarted` handler if your UI has one. Set `manageBrowserLifecycle: false` and/or `resumeVoiceOnReconnect: false` to handle these yourself.
 
 ## Runtime Properties
 
@@ -428,6 +519,7 @@ client.connectionState     // ConnectionState enum (Disconnected, Connecting, Co
 client.isConnected         // boolean shorthand
 client.isVoiceActive       // true while voice session is running
 client.isMuted             // current mute state
+client.isPushToTalkActive  // talk button held (including pending readiness)
 client.suppressMicDuringPlayback // get/set at runtime without reconnecting
 client.session             // SessionInfo | null after connect
 ```
@@ -452,6 +544,8 @@ import { parseActions } from '@estuary-ai/sdk';
 // Types (import type)
 import type {
   EstuaryConfig,
+  ClientCredential,
+  TokenProvider,
   SessionInfo,
   CharacterInfo,
   BotResponse,
@@ -511,6 +605,16 @@ export default function Chat() {
 ```
 
 If using `next/dynamic` with `ssr: false`, the importing page must also be a client component in Next.js 16+.
+
+## Guardrail notifications
+
+Guarded replies can emit a passive safety notification:
+
+```ts
+client.on('guardrailEvent', event => console.log(event.action, event.messageId));
+```
+
+The rejected content was withheld before delivery. Keep approved audio and text playing; do not interrupt the character in response to this notification. Incident history is available from `GET /api/v1/characters/{characterId}/moderation-events`.
 
 ## Requirements
 

@@ -8,7 +8,7 @@ import {
 
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
-describe('estuary.audio_gap packets (contract 1.65)', () => {
+describe('estuary.audio_gap packets (contract 1.66)', () => {
   it('uses the contract topic', () => {
     expect(AUDIO_GAP_TOPIC).toBe('estuary.audio_gap');
   });
