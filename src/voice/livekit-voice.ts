@@ -8,7 +8,7 @@ import type {
   VoiceMode,
 } from '../types';
 
-/** LiveKit data topic carrying server-inserted audio gaps (SDK_CONTRACT 1.66). */
+/** LiveKit data topic carrying server-inserted audio gaps (SDK_CONTRACT 1.67). */
 export const AUDIO_GAP_TOPIC = 'estuary.audio_gap';
 import type { SocketManager } from '../connection/socket-manager';
 import type { Logger } from '../utils/logger';

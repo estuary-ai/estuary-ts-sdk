@@ -192,7 +192,7 @@ export interface WireBotAnimation {
   is_final: boolean;
 }
 
-// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream, 1.65).
+// Wire envelope for bot_pose (SDK_CONTRACT.md §body_animation_stream, 1.66).
 // Emitted by the gateway response_router after worker -> GestureSync Triton.
 /** @internal */
 export interface WireBotPose {
@@ -366,7 +366,7 @@ export interface AudioPlaybackMetadata {
 
 /**
  * Silence the server inserted into a reply's LiveKit audio because TTS
- * delivery stalled (SDK_CONTRACT 1.66, `estuary.audio_gap`). `atMs` is on the
+ * delivery stalled (SDK_CONTRACT 1.67, `estuary.audio_gap`). `atMs` is on the
  * reply's own audio timeline, which `botPose` frame indices (`frame / 30` s) and
  * `botAnimation.timeCodeSec` share; neither stream contains the silence, so an
  * animation clock driven by audio playback should hold at `atMs` for
@@ -417,7 +417,7 @@ export interface BotAnimation {
   isFinal: boolean;
 }
 
-/** The bot_pose wire rig this SDK understands (SDK_CONTRACT 1.65). */
+/** The bot_pose wire rig this SDK understands (SDK_CONTRACT 1.66). */
 export const BODY_RIG_ID = 'mhr126';
 
 /**
@@ -856,7 +856,7 @@ export type EstuaryEventMap = {
   audioPlaybackComplete: (messageId: string) => void;
   /** Bot audio level 0.0–1.0, emitted during playback for both transports. */
   botAudioLevel: (level: number) => void;
-  /** Silence the server inserted into a reply's audio (LiveKit only, contract 1.66). */
+  /** Silence the server inserted into a reply's audio (LiveKit only, contract 1.67). */
   botAudioGap: (gap: BotAudioGap) => void;
   memoryUpdated: (event: MemoryUpdatedEvent) => void;
   scriptLineStarted: (info: ScriptLineStartedInfo) => void;

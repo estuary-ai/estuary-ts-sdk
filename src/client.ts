@@ -421,7 +421,7 @@ export class EstuaryClient extends TypedEventEmitter<EstuaryEventMap> {
     this.voiceManager.setAudioLevelCallback?.((level: number) => {
       this.emit('botAudioLevel', level);
     });
-    // Server-inserted silence in a reply's LiveKit audio (contract 1.66)
+    // Server-inserted silence in a reply's LiveKit audio (contract 1.67)
     this.voiceManager.setAudioGapCallback?.((gap: BotAudioGap) => {
       this.emit('botAudioGap', gap);
     });
