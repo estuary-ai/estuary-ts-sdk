@@ -101,8 +101,6 @@ export class AudioPlayer {
     }
 
     this._isCleared = false;
-    // Cancel pending drain — more audio is arriving
-    this.cancelDrain();
 
     // Play at the audio's OWN sample rate (from the bot_voice payload, e.g.
     // 24000), NOT the SDK's configured `this.sampleRate` — that constructor arg
@@ -122,16 +120,7 @@ export class AudioPlayer {
     const buffer = ctx.createBuffer(1, float32.length, playbackRate);
     buffer.getChannelData(0).set(float32);
 
-    // New message — reset the played-time accumulator. Any in-flight
-    // source for the previous message has its onended fire-and-forget;
-    // the messageId check inside onended skips accumulating into the
-    // new message's clock so there's no cross-message contamination.
-    if (voice.messageId !== this._msgId) {
-      this._msgId = voice.messageId;
-      this._msgPlayedTime = 0;
-      this._msgCurrentSegmentStart = null;
-    }
-
+    // A future message must not steal the clock from the playing source.
     this.queue.push({ buffer, messageId: voice.messageId });
 
     // New data arrived — cancel any pending drain timeout so we don't
@@ -191,11 +180,13 @@ export class AudioPlayer {
    * this.
    */
   getAudioElapsedForMessage(messageId: string): number {
-    if (this._msgId !== messageId) return 0;
+    if (this.currentMessageId !== messageId) return 0;
     if (!this.audioContext) return 0;
     let total = this._msgPlayedTime;
     if (this._msgCurrentSegmentStart !== null) {
-      total += this.audioContext.currentTime - this._msgCurrentSegmentStart;
+      // onended can arrive late when the renderer is busy.
+      const elapsed = this.audioContext.currentTime - this._msgCurrentSegmentStart;
+      total += Math.min(this.currentSource?.buffer?.duration ?? 0, Math.max(0, elapsed));
     }
     return Math.max(0, total);
   }
@@ -291,6 +282,11 @@ export class AudioPlayer {
     if (messageId !== this.currentMessageId) {
       if (this.currentMessageId) {
         this.onEvent({ type: 'complete', messageId: this.currentMessageId });
+      }
+      if (this._msgId !== messageId) {
+        this._msgId = messageId;
+        this._msgPlayedTime = 0;
+        this._msgCurrentSegmentStart = null;
       }
       this.currentMessageId = messageId;
       this.onEvent({ type: 'started', messageId });
